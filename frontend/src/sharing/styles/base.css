@@ -1798,8 +1798,8 @@ html[data-theme="dark"] .site-header {
   top: 0;
 }
 .brand-icon {
-  background-color: currentColor;
-  mask: url("/chain-cloud.svg") center / 28px 28px no-repeat;
+  background: url("/chain-cloud.svg") center / 28px 28px no-repeat;
+  mask: none;
 }
 .avatar {
   width: 24px;
