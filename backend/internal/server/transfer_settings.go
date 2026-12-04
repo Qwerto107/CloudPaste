@@ -30,6 +30,10 @@ func (a *App) transferSettingRange(key string) (int64, int64) {
 		return 1, 10240
 	case "transfer_reconnect_minutes":
 		return 0, 60
+	case "transfer_lifetime_hours":
+		return 0, 876000
+	case "transfer_offer_timeout_minutes":
+		return 0, 5256000
 	case "transfer_max_rooms":
 		return 1, 256
 	case "transfer_max_rooms_per_owner":
@@ -39,7 +43,7 @@ func (a *App) transferSettingRange(key string) (int64, int64) {
 }
 
 func (a *App) restoreTransferSettings() error {
-	rows, err := a.db.Query("SELECT key,value FROM settings WHERE key IN ('transfer_rate_mb','transfer_max_relays','transfer_max_file_mb','transfer_folder_concurrency','transfer_reconnect_minutes','transfer_max_rooms','transfer_max_rooms_per_owner','transfer_stun','transfer_enabled')")
+	rows, err := a.db.Query("SELECT key,value FROM settings WHERE key IN ('transfer_rate_mb','transfer_max_relays','transfer_max_file_mb','transfer_folder_concurrency','transfer_reconnect_minutes','transfer_lifetime_hours','transfer_offer_timeout_minutes','transfer_max_rooms','transfer_max_rooms_per_owner','transfer_stun','transfer_enabled')")
 	if err != nil {
 		return err
 	}
@@ -94,6 +98,10 @@ func (a *App) applyTransferSettings(values map[string]string) {
 			h.maxFile = n << 20
 		case "transfer_reconnect_minutes":
 			h.reconnect = time.Duration(n) * time.Minute
+		case "transfer_lifetime_hours":
+			h.lifetime = time.Duration(n) * time.Hour
+		case "transfer_offer_timeout_minutes":
+			h.offerTimeout = time.Duration(n) * time.Minute
 		case "transfer_max_rooms":
 			h.maxRooms = int(n)
 		case "transfer_max_rooms_per_owner":
@@ -114,8 +122,10 @@ func (a *App) transferSettingValues() map[string]string {
 		"transfer_max_relays":          strconv.Itoa(h.maxRelays),
 		"transfer_folder_concurrency":  strconv.Itoa(h.folderConcurrency),
 		"transfer_max_file_mb":         strconv.FormatInt(h.maxFile>>20, 10),
-		"transfer_reconnect_minutes":   strconv.FormatInt(int64(h.reconnect/time.Minute), 10),
-		"transfer_max_rooms":           strconv.Itoa(h.maxRooms),
-		"transfer_max_rooms_per_owner": strconv.Itoa(h.maxRoomsPerOwner),
+		"transfer_reconnect_minutes":     strconv.FormatInt(int64(h.reconnect/time.Minute), 10),
+		"transfer_lifetime_hours":        strconv.FormatInt(int64(h.lifetime/time.Hour), 10),
+		"transfer_offer_timeout_minutes": strconv.FormatInt(int64(h.offerTimeout/time.Minute), 10),
+		"transfer_max_rooms":             strconv.Itoa(h.maxRooms),
+		"transfer_max_rooms_per_owner":   strconv.Itoa(h.maxRoomsPerOwner),
 	}
 }

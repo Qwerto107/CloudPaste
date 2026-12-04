@@ -677,9 +677,16 @@ html[data-theme="dark"] #app .share-name-input {
     color 0.2s,
     background 0.2s;
 }
-#app .expiry-chip:hover {
+#app .expiry-chip:hover:not(:disabled) {
   border-color: var(--line-strong) !important;
   color: var(--text);
+}
+#app .expiry-chip:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  background: var(--surface) !important;
+  color: var(--muted) !important;
+  border-color: var(--line) !important;
 }
 #app .expiry-chip.active {
   border-color: color-mix(in srgb, var(--accent) 50%, transparent) !important;
@@ -974,11 +981,17 @@ html[data-theme="dark"] #app .share-name-input {
   margin-top: 0;
 }
 #app .transfer-entry-card {
-  display: grid;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   gap: 16px !important;
   padding: 16px !important;
   background: var(--surface) !important;
+}
+#app .transfer-entry-card > .transfer-join-safety {
+  margin-top: auto;
+}
+#app .transfer-entry-card > .transfer-join-safety + .ui-button {
+  margin-top: 0;
 }
 #app .transfer-entry-heading {
   display: flex;

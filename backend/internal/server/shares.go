@@ -445,7 +445,11 @@ func (a *App) updateShare(w http.ResponseWriter, r *http.Request) error {
 			s.MaxViews = *body.MaxViews
 			s.Views = 0
 		}
-		if err = validateExpiry(s.ExpiresAt, s.MaxViews); err != nil {
+		if body.ExpiresAt != nil {
+			if err = a.validateShareExpiry(r, s.ExpiresAt, s.MaxViews); err != nil {
+				return s, err
+			}
+		} else if err = validateExpiry(s.ExpiresAt, s.MaxViews); err != nil {
 			return s, err
 		}
 		s.UpdatedAt = nowText()

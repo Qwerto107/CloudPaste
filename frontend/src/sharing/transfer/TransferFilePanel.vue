@@ -1,10 +1,11 @@
 <script setup>
+import { computed } from "vue";
 import Icon from "../Icon.vue";
 import EmptyIllustration from "../EmptyIllustration.vue";
 import MobileSheet from "../ui/MobileSheet.vue";
 import { fileDisplay } from "../file-display.js";
 
-defineProps({
+const props = defineProps({
   open: { type: Boolean, default: false },
   connected: { type: Boolean, default: false },
   autoReceive: { type: Boolean, default: false },
@@ -15,6 +16,9 @@ defineProps({
   fileGroups: { type: Array, required: true },
   myMember: { type: Number, required: true },
   active: { type: Boolean, default: false },
+  folderActive: { type: Boolean, default: false },
+  fileSlotsFull: { type: Boolean, default: false },
+  queuedIds: { type: Array, default: () => [] },
   folderSavingSupported: { type: Boolean, default: false },
   directButtonTheme: { type: Object, required: true },
   folderStateLabels: { type: Object, required: true },
@@ -37,9 +41,48 @@ const emit = defineEmits([
   "remove-task",
   "retry",
   "accept",
+  "accept-all",
+  "cancel-queue",
+  "cancel-all",
   "copy-download-link",
   "send",
 ]);
+
+const pendingIncomingCount = computed(() => {
+  const current = props.fileGroups.find((group) => group.key === "current");
+  if (!current) return 0;
+  return current.files.filter(
+    (file) =>
+      file.state === "offered" &&
+      file.from !== props.myMember &&
+      !props.queuedIds.includes(file.id),
+  ).length;
+});
+
+const cancelableFilesCount = computed(() => {
+  const current = props.fileGroups.find((group) => group.key === "current");
+  if (!current) return 0;
+  return current.files.filter((file) =>
+    ["offered", "active"].includes(file.state),
+  ).length;
+});
+
+const currentGroupTitle = computed(() => {
+  const current = props.fileGroups.find((group) => group.key === "current");
+  if (!current) return "当前任务";
+  const hasActive =
+    current.files.some((file) => file.state === "active") ||
+    current.folders.some((folder) => folder.state === "active");
+  return hasActive ? "传输中" : "待接收";
+});
+
+const preferDirect = computed(
+  () => props.preferredTransport === "p2p" && props.canDirect,
+);
+
+const batchUseDirect = computed(
+  () => preferDirect.value && props.folderSavingSupported,
+);
 </script>
 
 <template>
@@ -120,6 +163,44 @@ const emit = defineEmits([
           </div></span
         >
       </div>
+      <div
+        v-if="connected && (pendingIncomingCount >= 2 || queuedIds.length > 0)"
+        class="transfer-batch-bar"
+      >
+        <span class="muted small">{{
+          queuedIds.length
+            ? `排队中 ${queuedIds.length} 个${pendingIncomingCount ? ` · 另有 ${pendingIncomingCount} 个待接收` : ""}`
+            : `待接收 ${pendingIncomingCount} 个文件`
+        }}</span>
+        <div class="transfer-batch-actions">
+          <UiButton
+            v-if="pendingIncomingCount >= 1"
+            type="button"
+            class="primary"
+            size="small"
+            icon="download"
+            :disabled="folderActive"
+            :title="
+              batchUseDirect
+                ? '选择一个目录，点对点并行保存全部文件'
+                : '按并发队列自动中继下载全部文件'
+            "
+            @click="emit('accept-all', batchUseDirect)"
+            >{{
+              batchUseDirect ? "全部接收（直连）" : "全部接收"
+            }}</UiButton
+          >
+          <UiButton
+            v-if="queuedIds.length > 0"
+            type="button"
+            class="quiet"
+            size="small"
+            icon="close"
+            @click="emit('cancel-queue')"
+            >取消排队</UiButton
+          >
+        </div>
+      </div>
       <div v-if="!fileGroups.some((group) => group.key === 'current')">
         <h3 class="transfer-list-heading">传输中</h3>
         <div class="muted transfer-file-empty">
@@ -140,12 +221,23 @@ const emit = defineEmits([
         <summary v-if="group.ended">
           已结束的传输（{{ group.files.length + group.folders.length }}）
         </summary>
-        <h3 v-else class="transfer-list-heading">
-          传输中
-          <span class="transfer-count">{{
-            group.files.length + group.folders.length
-          }}</span>
-        </h3>
+        <div v-else class="transfer-group-bar">
+          <h3 class="transfer-list-heading">
+            {{ currentGroupTitle }}
+            <span class="transfer-count">{{
+              group.files.length + group.folders.length
+            }}</span>
+          </h3>
+          <UiButton
+            v-if="connected && cancelableFilesCount >= 2"
+            type="button"
+            class="quiet transfer-cancel-all"
+            size="small"
+            icon="close"
+            @click="emit('cancel-all')"
+            >全部取消</UiButton
+          >
+        </div>
         <div class="transfer-file-list">
           <article
             v-for="folder in group.folders"
@@ -408,10 +500,28 @@ const emit = defineEmits([
               >
               <div class="transfer-file-copy">
                 <div class="transfer-file-title">
-                  <strong>{{ file.name }}</strong
+                  <strong :title="file.name">{{ file.name }}</strong
                   ><span>{{ size(file.size) }}</span>
                   <UiButton
-                    v-if="
+                    v-if="['offered', 'active'].includes(file.state)"
+                    type="button"
+                    class="quiet transfer-remove transfer-cancel-icon"
+                    size="small"
+                    icon="close"
+                    :title="
+                      file.state === 'offered' && file.from !== myMember
+                        ? '拒绝接收'
+                        : '取消传输'
+                    "
+                    :aria-label="
+                      (file.state === 'offered' && file.from !== myMember
+                        ? '拒绝接收 '
+                        : '取消传输 ') + file.name
+                    "
+                    @click="emit('send', { type: 'cancel', id: file.id })"
+                  />
+                  <UiButton
+                    v-else-if="
                       ['cancelled', 'failed', 'complete'].includes(file.state)
                     "
                     type="button"
@@ -429,7 +539,7 @@ const emit = defineEmits([
                       file.from === myMember ? "↑" : "↓"
                     }}</span>
                     {{
-                      file.from === myMember ? "我发送的" : "对方发送的"
+                      file.from === myMember ? "我" : "对方"
                     }}</span
                   >
                   <span class="transfer-tag" :class="fileStatus(file).kind">{{
@@ -437,7 +547,7 @@ const emit = defineEmits([
                   }}</span>
                   <!-- 只给任务状态着色，传输方式使用文字，减少重复色块。 -->
                   <span v-if="file.mode" class="muted transfer-mode">
-                    {{ file.mode === "p2p" ? "点对点" : "实时中继" }}</span
+                    {{ file.mode === "p2p" ? "直连" : "中继" }}</span
                   >
                   <time
                     v-if="file.sentLabel"
@@ -445,7 +555,7 @@ const emit = defineEmits([
                     :datetime="file.sent_at"
                     :title="file.sentLabel"
                     :aria-label="`发送时间 ${file.sentLabel}`"
-                    >发送于 {{ file.sentTimeLabel }}</time
+                    >{{ file.sentTimeLabel }}</time
                   >
                 </div>
               </div>
@@ -478,7 +588,16 @@ const emit = defineEmits([
                 }}% · {{ size(file.speed) }}/s</span
               >
             </p>
-            <div class="transfer-file-actions">
+            <div
+              class="transfer-file-actions"
+              :class="{
+                'single-download-row':
+                  connected &&
+                  file.state === 'offered' &&
+                  file.from !== myMember &&
+                  !queuedIds.includes(file.id),
+              }"
+            >
               <UiButton
                 v-if="
                   connected &&
@@ -500,27 +619,30 @@ const emit = defineEmits([
                   file.from !== myMember
                 "
               >
-                <UiButton
-                  v-if="canDirect"
-                  class="transfer-action transfer-download-choice"
-                  :class="{ primary: preferredTransport === 'p2p' }"
-                  size="small"
-                  icon="download"
-                  :disabled="active || file.accepting"
-                  @click="emit('accept', file, true)"
-                  >点对点下载</UiButton
+                <span
+                  v-if="queuedIds.includes(file.id)"
+                  class="transfer-tag active"
+                  >排队中</span
                 >
-                <UiButton
-                  class="transfer-action transfer-download-choice"
-                  :class="{
-                    primary: preferredTransport === 'relay' || !canDirect,
-                  }"
-                  size="small"
-                  icon="download"
-                  :disabled="active || file.accepting"
-                  @click="emit('accept', file, false)"
-                  >中继下载</UiButton
-                >
+                <template v-else>
+                  <UiButton
+                    class="primary transfer-action transfer-download-choice"
+                    size="small"
+                    icon="download"
+                    :disabled="fileSlotsFull || file.accepting"
+                    @click="emit('accept', file, preferDirect, false)"
+                    >{{ preferDirect ? "点对点下载" : "中继下载" }}</UiButton
+                  >
+                  <UiButton
+                    class="transfer-action icon-button"
+                    size="small"
+                    icon="link"
+                    title="生成可复制的多路下载链接（支持 IDM / AB 下载器）"
+                    :aria-label="`生成 ${file.name} 下载器链接`"
+                    :disabled="fileSlotsFull || file.accepting"
+                    @click="emit('accept', file, false, true)"
+                  />
+                </template>
               </template>
               <template v-if="file.url && file.mode === 'tool'">
                 <UiButton
@@ -562,20 +684,6 @@ const emit = defineEmits([
               </template>
               <span v-else-if="file.url" class="muted"
                 >已请求下载，请查看下载记录</span
-              >
-              <UiButton
-                v-if="['offered', 'active'].includes(file.state)"
-                class="transfer-action"
-                size="small"
-                icon="close"
-                @click="emit('send', { type: 'cancel', id: file.id })"
-                >{{
-                  file.state === "offered" && file.from !== myMember
-                    ? "拒绝接收"
-                    : file.mode === "tool"
-                      ? "取消传输"
-                      : "取消"
-                }}</UiButton
               >
             </div>
             <details

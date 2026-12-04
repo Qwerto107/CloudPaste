@@ -266,3 +266,58 @@ func TestTransferRoomQuotaConfigurableAndWSLinkage(t *testing.T) {
 		t.Fatalf("越界值不应覆盖原配额，实际 %s/%s", vals["transfer_max_rooms"], vals["transfer_max_rooms_per_owner"])
 	}
 }
+
+func TestTransferLifetimeAndOfferTimeoutConfigurable(t *testing.T) {
+	f := newFixture(t)
+	vals := f.app.transferSettingValues()
+	if vals["transfer_lifetime_hours"] != "6" || vals["transfer_offer_timeout_minutes"] != "30" {
+		t.Fatalf("默认值应为 6 小时 / 30 分钟，实际 %s / %s", vals["transfer_lifetime_hours"], vals["transfer_offer_timeout_minutes"])
+	}
+
+	// 设为不限（0）
+	f.app.applyTransferSettings(map[string]string{
+		"transfer_lifetime_hours":        "0",
+		"transfer_offer_timeout_minutes": "0",
+	})
+	vals = f.app.transferSettingValues()
+	if vals["transfer_lifetime_hours"] != "0" || vals["transfer_offer_timeout_minutes"] != "0" {
+		t.Fatalf("应允许设为 0（不限），实际 %s / %s", vals["transfer_lifetime_hours"], vals["transfer_offer_timeout_minutes"])
+	}
+
+	// 无限时长房间不过期，且 peerOfflineLocked 使用断线重连窗口作为截止时间
+	now := time.Now()
+	unlimited := &transferRoom{
+		created: now.Add(-48 * time.Hour),
+		members: [2]*transferMember{{disconnectedAt: now}, {}},
+	}
+	if unlimited.expired(now.Add(1000 * time.Hour)) {
+		t.Fatal("无限时长房间不应判定为过期")
+	}
+	if unlimited.expiresAtJSON() != nil {
+		t.Fatalf("无限时长房间的 expires_at 应为 nil，实际 %v", unlimited.expiresAtJSON())
+	}
+	f.app.transfers.mu.Lock()
+	offline := f.app.transfers.peerOfflineLocked(unlimited)
+	f.app.transfers.mu.Unlock()
+	if until, ok := offline["reconnect_until"].(time.Time); !ok || until.IsZero() {
+		t.Fatalf("无限时长房间断线时应给出有效重连截止时间，实际 %v", offline["reconnect_until"])
+	}
+
+	// 设为自定义正值并验证文件夹待接收超时
+	f.app.applyTransferSettings(map[string]string{
+		"transfer_lifetime_hours":        "12",
+		"transfer_offer_timeout_minutes": "15",
+	})
+	vals = f.app.transferSettingValues()
+	if vals["transfer_lifetime_hours"] != "12" || vals["transfer_offer_timeout_minutes"] != "15" {
+		t.Fatalf("自定义值应生效，实际 %s / %s", vals["transfer_lifetime_hours"], vals["transfer_offer_timeout_minutes"])
+	}
+	folder := &transferFolder{id: "f1", state: "offered", created: now.Add(-16 * time.Minute), current: map[string]bool{}}
+	roomWithFolder := &transferRoom{id: "r1", folders: map[string]*transferFolder{"f1": folder}, files: map[string]*transferFile{}}
+	f.app.transfers.mu.Lock()
+	f.app.transfers.expireFoldersLocked(roomWithFolder, now)
+	f.app.transfers.mu.Unlock()
+	if folder.state != "cancelled" {
+		t.Fatalf("超过待接收超时的文件夹应被取消，实际状态 %q", folder.state)
+	}
+}

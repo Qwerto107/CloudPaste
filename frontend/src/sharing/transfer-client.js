@@ -22,6 +22,26 @@ const legacyReceiveWindow = 2 * 1024 * 1024;
 const sendBufferLimit = 4 * 1024 * 1024;
 const defaultReconnectWindow = 5 * 60 * 1000;
 const latencyPollInterval = 5000;
+export const maxConcurrentFiles = 8;
+
+async function createUniqueWritable(dirHandle, name) {
+  const safeName = String(name || "file").replace(/[/\\]/g, "_") || "file";
+  const dot = safeName.lastIndexOf(".");
+  const base = dot > 0 ? safeName.slice(0, dot) : safeName;
+  const ext = dot > 0 ? safeName.slice(dot) : "";
+  for (let i = 0; i < 1000; i++) {
+    const candidate = i === 0 ? safeName : `${base} (${i})${ext}`;
+    try {
+      await dirHandle.getFileHandle(candidate, { create: false });
+      continue;
+    } catch (error) {
+      if (error?.name !== "NotFoundError") throw error;
+    }
+    const handle = await dirHandle.getFileHandle(candidate, { create: true });
+    return await handle.createWritable();
+  }
+  throw new Error(`无法在所选目录创建文件 ${safeName}`);
+}
 
 // getRandomValues 也能用于局域网 HTTP；这些编号仅关联消息，认证票据由服务端生成。
 export function transferID() {
@@ -63,6 +83,20 @@ export class TransferClient {
     this.folderOfferOwners = new Map();
     this.folderConcurrencyUpdates = new Set();
     this.folderDirect = new FolderDirectTransfers(this);
+    this.fileDirect = new FolderDirectTransfers(this, {
+      prefix: "file:",
+      maxJobs: maxConcurrentFiles,
+      onFail: (id, error) => this.fileFailed(id, error),
+      onProgress: (progress) => {
+        for (const entry of progress) {
+          this.send({ type: "progress", id: entry.id, bytes: entry.bytes });
+        }
+      },
+    });
+    this.peerMultiFile = false;
+    this.picking = false;
+    this.receiveQueue = [];
+    this.receiveQueueBusy = false;
     this.paused = false;
     this.paired = false;
     this.reconnectAttempt = 0;
@@ -374,6 +408,7 @@ export class TransferClient {
 
   pauseTransfers() {
     this.stopLatencyPolling();
+    this.cancelReceiveQueue();
     if (this.paused) return;
     this.paused = true;
     const peer = this.peer,
@@ -531,7 +566,8 @@ export class TransferClient {
     if (
       message.type === "progress" &&
       (this.receiving?.id === message.id ||
-        this.folderDirect.hasReceiver(message.id))
+        this.folderDirect.hasReceiver(message.id) ||
+        this.fileDirect.hasReceiver(message.id))
     )
       return;
     if (message.type === "paired") this.startPeer(message);
@@ -579,6 +615,13 @@ export class TransferClient {
     if (message.type === "error") {
       this.debug("服务端拒绝互传请求", {}, true);
       this.abortDirect(message.id);
+      this.fileDirect.remove(message.id);
+      if (message.id && this.receiveQueue.some((item) => item.id === message.id)) {
+        this.receiveQueue = this.receiveQueue.filter(
+          (item) => item.id !== message.id,
+        );
+        this.emitReceiveQueue();
+      }
       this.pendingOffers.delete(message.client_id);
       this.sources.delete(message.client_id);
       const folderSource = this.folderSources.get(message.client_id);
@@ -622,15 +665,15 @@ export class TransferClient {
     }
     if (message.type === "start") {
       this.debug("开始发送文件", { mode: message.mode });
+      const file = this.files.get(message.id);
       const task =
         message.mode === "relay"
           ? this.upload(message)
-          : this.files.get(message.id)?.folder
-            ? this.folderDirect.start(
-                this.files.get(message.id),
-                this.sources.get(this.files.get(message.id).client_id),
-              )
-            : this.sendDirect(message.id);
+          : file?.folder
+            ? this.folderDirect.start(file, this.sources.get(file.client_id))
+            : this.peerMultiFile
+              ? this.fileDirect.start(file, this.sources.get(file?.client_id))
+              : this.sendDirect(message.id);
       task.catch((error) => {
         const folder = this.files.get(message.id)?.folder;
         if (folder) this.folderFailed(folder.id, error);
@@ -692,9 +735,20 @@ export class TransferClient {
         this.autoAccepting = null;
       this.abortDirect(message.id);
       this.folderDirect.remove(message.id);
+      this.fileDirect.remove(message.id);
       this.stopFolderDownload(message.id);
-      // 取消后重建直连，旧通道及其残留分块不进入下一次接收。
-      if (message.mode === "p2p" && message.state !== "complete") {
+      if (this.receiveQueue.some((item) => item.id === message.id)) {
+        this.receiveQueue = this.receiveQueue.filter(
+          (item) => item.id !== message.id,
+        );
+        this.emitReceiveQueue();
+      }
+      // 取消后重建直连（仅旧版单通道模式需要），旧通道及其残留分块不进入下一次接收。
+      if (
+        !this.peerMultiFile &&
+        message.mode === "p2p" &&
+        message.state !== "complete"
+      ) {
         const file = this.files.get(message.id);
         if (file && !file.folder && !file.directReset) {
           file.directReset = true;
@@ -727,6 +781,7 @@ export class TransferClient {
       }
     }
     this.receiveNextAutoFile();
+    void this.dispatchReceiveQueue();
   }
 
   offerFolder(folder) {
@@ -1127,6 +1182,7 @@ export class TransferClient {
     // 仅保存本次连接的接收同意；关闭只影响后续任务，不中断正在下载的文件。
     this.autoReceive = Boolean(enabled);
     this.receiveNextAutoFile();
+    void this.dispatchReceiveQueue();
   }
 
   async receiveImage(message) {
@@ -1167,41 +1223,171 @@ export class TransferClient {
     }
   }
 
-  async accept(file, direct, useDownloadTool = false) {
+  activeOrdinaryFileCount() {
+    let count = 0;
+    for (const file of this.files.values()) {
+      if (!file.folder && !file.image_type && file.state === "active") count++;
+    }
+    return count;
+  }
+
+  emitReceiveQueue() {
+    this.onEvent({
+      type: "receive-queue",
+      ids: this.receiveQueue.map((item) => item.id),
+    });
+  }
+
+  cancelReceiveQueue() {
+    if (!this.receiveQueue.length) return;
+    this.receiveQueue = [];
+    this.emitReceiveQueue();
+  }
+
+  async acceptAll(files, direct, concurrency = 4) {
+    if (this.closed || this.paused) throw new Error("连接不可用");
+    if (this.folderDestinations.size)
+      throw new Error("请先完成当前文件夹传输");
+    const existing = new Set(this.receiveQueue.map((item) => item.id));
+    const targets = (files || []).filter(
+      (file) =>
+        file &&
+        !file.folder &&
+        !file.image_type &&
+        file.state === "offered" &&
+        file.from !== this.member &&
+        !existing.has(file.id),
+    );
+    if (!targets.length) return;
+    let dirHandle = null;
+    if (direct) {
+      if (!this.directReady || !canSaveDirectly())
+        throw new Error("当前浏览器无法直连保存，请使用中继接收");
+      if (typeof window?.showDirectoryPicker !== "function")
+        throw new Error("当前浏览器不支持批量选择保存目录，请使用中继全部接收");
+      if (this.picking) throw new Error("请先完成当前保存位置选择");
+      this.picking = true;
+      try {
+        dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+      } finally {
+        this.picking = false;
+      }
+      if (this.closed || !this.directReady) throw new Error("连接已断开");
+    }
+    const limit = Math.min(
+      maxConcurrentFiles,
+      Math.max(1, Math.round(Number(concurrency) || 4)),
+    );
+    for (const file of targets) {
+      this.receiveQueue.push({ id: file.id, direct, dirHandle, limit });
+    }
+    this.emitReceiveQueue();
+    await this.dispatchReceiveQueue();
+  }
+
+  async dispatchReceiveQueue() {
     if (
-      this.accepting ||
-      this.receiving ||
+      this.receiveQueueBusy ||
+      this.closed ||
+      this.paused ||
+      this.folderDestinations.size ||
+      !this.receiveQueue.length
+    )
+      return;
+    this.receiveQueueBusy = true;
+    try {
+      while (
+        this.receiveQueue.length &&
+        !this.closed &&
+        !this.paused &&
+        !this.folderDestinations.size
+      ) {
+        const next = this.receiveQueue[0];
+        const file = this.files.get(next.id);
+        if (!file || file.state !== "offered") {
+          this.receiveQueue.shift();
+          this.emitReceiveQueue();
+          continue;
+        }
+        const limit = next.direct
+          ? this.peerMultiFile
+            ? next.limit
+            : 1
+          : Math.min(next.limit, 4);
+        if (this.activeOrdinaryFileCount() >= limit) break;
+        if (next.direct && !this.directReady) {
+          this.cancelReceiveQueue();
+          break;
+        }
+        this.receiveQueue.shift();
+        this.emitReceiveQueue();
+        try {
+          let writer = null;
+          if (next.direct && next.dirHandle) {
+            writer = await createUniqueWritable(next.dirHandle, file.name);
+          }
+          await this.accept(file, next.direct, false, writer);
+          // 标记本地已发出 accept，避免下一次循环在服务端回传 state=active 前超发。
+          if (file.state === "offered") file.state = "active";
+        } catch (error) {
+          this.onEvent({ type: "error", message: error.message });
+        }
+      }
+    } finally {
+      this.receiveQueueBusy = false;
+    }
+  }
+
+  async accept(file, direct, useDownloadTool = false, writerOverride = null) {
+    if (
       (this.folderDestinations.size && !file.folder) ||
       (this.autoAccepting && this.autoAccepting !== file.id)
     )
       throw new Error("请先完成当前接收操作");
-    this.accepting = true;
+    if (direct && !this.peerMultiFile && (this.accepting || this.receiving))
+      throw new Error("请先完成当前接收操作");
+    if (!file.folder && !file.image_type && this.activeOrdinaryFileCount() >= maxConcurrentFiles)
+      throw new Error("同时传输的文件数量已达上限");
+    if (!writerOverride) this.accepting = true;
     try {
       if (direct) {
         if (!this.directReady || !canSaveDirectly())
           throw new Error("当前浏览器无法直连保存，请使用中继接收");
-        // 文件选择器必须直接由用户点击触发，写盘完成后才确认该块已接收。
-        const handle = await window.showSaveFilePicker({
-          suggestedName: file.name,
-        });
-        const writer = await handle.createWritable();
+        let writer = writerOverride;
+        if (!writer) {
+          if (this.picking) throw new Error("请先完成当前保存位置选择");
+          this.picking = true;
+          try {
+            // 文件选择器必须直接由用户点击触发，写盘完成后才确认该块已接收。
+            const handle = await window.showSaveFilePicker({
+              suggestedName: file.name,
+            });
+            writer = await handle.createWritable();
+          } finally {
+            this.picking = false;
+          }
+        }
         if (this.closed || !this.directReady) {
           await writer.abort();
           throw new Error("连接已断开");
         }
-        this.receiving = {
-          id: file.id,
-          size: file.size,
-          bytes: 0,
-          queued: 0,
-          received: 0,
-          chunks: [],
-          pendingBytes: 0,
-          writer,
-          chain: Promise.resolve(),
-          lastProgress: 0,
-          lastUI: 0,
-        };
+        if (this.peerMultiFile) {
+          this.fileDirect.prepare(file, writer);
+        } else {
+          this.receiving = {
+            id: file.id,
+            size: file.size,
+            bytes: 0,
+            queued: 0,
+            received: 0,
+            chunks: [],
+            pendingBytes: 0,
+            writer,
+            chain: Promise.resolve(),
+            lastProgress: 0,
+            lastUI: 0,
+          };
+        }
       }
       try {
         this.debug("选择接收方式", {
@@ -1215,10 +1401,11 @@ export class TransferClient {
         });
       } catch (error) {
         this.abortDirect(file.id);
+        this.fileDirect.remove(file.id);
         throw error;
       }
     } finally {
-      this.accepting = false;
+      if (!writerOverride) this.accepting = false;
     }
   }
 
@@ -1398,6 +1585,7 @@ export class TransferClient {
                 generation,
                 max_chunk_size: maxChunkSize,
                 receive_window: receiveWindow,
+                multi_file: true,
               },
             });
           }
@@ -1409,11 +1597,13 @@ export class TransferClient {
           }
         });
     }
-    // 两端都可能发送文件夹；独立通道只绑定已授权的子任务。
+    // 两端都可能发送文件夹或并发普通文件；独立通道只绑定已授权的任务。
     peer.ondatachannel = ({ channel }) => {
       if (this.closed || this.peer !== peer) channel.close();
       else if (channel.label.startsWith("folder:"))
         this.folderDirect.attach(channel);
+      else if (channel.label.startsWith("file:"))
+        this.fileDirect.attach(channel);
       else if (channel.label === "transfer" && !this.channel)
         this.attachChannel(channel);
       else channel.close();
@@ -1446,6 +1636,7 @@ export class TransferClient {
         data.receive_window >= maxChunkSize
           ? Math.min(receiveWindow, data.receive_window)
           : legacyReceiveWindow;
+      this.peerMultiFile = data.multi_file === true;
       await peer.setRemoteDescription(data.description);
       if (this.closed || this.peer !== peer) return;
       this.debug("已应用远端描述", { type: expected });
@@ -1471,6 +1662,7 @@ export class TransferClient {
             generation: this.peerGeneration,
             max_chunk_size: maxChunkSize,
             receive_window: receiveWindow,
+            multi_file: true,
           },
         });
       }
@@ -1739,6 +1931,10 @@ export class TransferClient {
       if (folder.state === "active" && folder.mode === "p2p")
         this.folderFailed(folder.id, new Error("直连中断，请重新发送文件夹"));
     this.folderDirect.close();
+    const multiIds = [...this.fileDirect.jobs.keys()];
+    this.fileDirect.close();
+    for (const fid of multiIds)
+      this.fileFailed(fid, new Error("直连中断，本次传输已停止，请重新发送"));
     const id = this.sending?.id || this.receiving?.id;
     if (id)
       this.fileFailed(id, new Error("直连中断，本次传输已停止，请重新发送"));
@@ -1815,6 +2011,8 @@ export class TransferClient {
     this.autoReceive = false;
     for (const source of this.folderSources.values()) source.controller.abort();
     this.folderDirect.close();
+    this.fileDirect.close();
+    this.receiveQueue = [];
     for (const id of this.folderDownloads.keys()) this.stopFolderDownload(id);
     this.folderRelayStarting = null;
     this.folderOfferOwners.clear();

@@ -12,7 +12,11 @@ import ShareAccessFields from "./ShareAccessFields.vue";
 import ShareResult from "./ShareResult.vue";
 import ExpirySelect from "./ExpirySelect.vue";
 import MobileSheet from "./ui/MobileSheet.vue";
-import { shareSettingsSummary } from "./share-expiry.js";
+import {
+  clampShareDefaultHours,
+  shareMaxExpiryHours,
+  shareSettingsSummary,
+} from "./share-expiry.js";
 import { fileDisplay, formatFileSize } from "./file-display.js";
 const route = useRoute();
 const picker = useTemplateRef("picker");
@@ -20,7 +24,12 @@ const files = ref([]);
 const storages = ref([]);
 const storage = ref("");
 const storageLoading = ref(false);
-const hours = ref(Number(settings.share_default_expiry_hours ?? 24));
+const hours = ref(
+  clampShareDefaultHours(
+    Number(settings.share_default_expiry_hours ?? 24),
+    shareMaxExpiryHours(session.type, settings),
+  ),
+);
 const password = ref("");
 const remark = ref("");
 const maxViews = ref(0);

@@ -6,8 +6,12 @@ const bufferedBytes = 4 * 1024 * 1024;
 const chunkBytes = 256 * 1024;
 
 export class FolderDirectTransfers {
-  constructor(client) {
+  constructor(client, options = {}) {
     this.client = client;
+    this.prefix = options.prefix ?? "folder:";
+    this.maxJobs = options.maxJobs ?? folderMaxConcurrency;
+    this.onFail = options.onFail || null;
+    this.onProgress = options.onProgress || null;
     this.jobs = new Map();
     this.waiters = new Set();
     this.outstanding = 0;
@@ -19,11 +23,13 @@ export class FolderDirectTransfers {
   }
 
   prepare(file, writer) {
-    if (this.jobs.size >= folderMaxConcurrency || this.jobs.has(file.id))
-      throw new Error("文件夹直连并发超过限制");
+    if (this.jobs.size >= this.maxJobs || this.jobs.has(file.id))
+      throw new Error(
+        this.prefix === "folder:" ? "文件夹直连并发超过限制" : "直连并发超过限制",
+      );
     this.jobs.set(file.id, {
       id: file.id,
-      folder: file.folder.id,
+      folder: file.folder?.id || null,
       size: file.size,
       writer,
       bytes: 0,
@@ -50,7 +56,11 @@ export class FolderDirectTransfers {
       .map((job) => ({ id: job.id, bytes: job.bytes }));
     if (!progress.length || this.client.closed) return;
     try {
-      this.client.send({ type: "folder-progress", progress });
+      if (this.onProgress) {
+        this.onProgress(progress);
+      } else {
+        this.client.send({ type: "folder-progress", progress });
+      }
       for (const entry of progress) {
         const job = this.jobs.get(entry.id);
         if (job) job.reported = entry.bytes;
@@ -61,11 +71,11 @@ export class FolderDirectTransfers {
   }
 
   attach(channel) {
-    const id = channel.label.slice("folder:".length);
+    const id = channel.label.slice(this.prefix.length);
     const job = this.jobs.get(id);
     // 只接收已被用户授权且已打开目标文件的通道，陌生通道不分配缓存。
     if (
-      !channel.label.startsWith("folder:") ||
+      !channel.label.startsWith(this.prefix) ||
       !job?.writer ||
       job.channel ||
       job.cancelled
@@ -99,15 +109,13 @@ export class FolderDirectTransfers {
   }
 
   async start(file, source) {
-    if (
-      !source ||
-      !this.client.directReady ||
-      this.jobs.size >= folderMaxConcurrency
-    )
-      throw new Error("文件夹直连不可用");
+    if (!source || !this.client.directReady || this.jobs.size >= this.maxJobs)
+      throw new Error(
+        this.prefix === "folder:" ? "文件夹直连不可用" : "直连不可用",
+      );
     const job = {
       id: file.id,
-      folder: file.folder.id,
+      folder: file.folder?.id || null,
       size: file.size,
       sent: 0,
       acked: 0,
@@ -117,7 +125,7 @@ export class FolderDirectTransfers {
     this.jobs.set(job.id, job);
     this.bind(
       job,
-      this.client.peer.createDataChannel(`folder:${file.id}`, {
+      this.client.peer.createDataChannel(`${this.prefix}${file.id}`, {
         ordered: true,
       }),
     );
@@ -287,7 +295,8 @@ export class FolderDirectTransfers {
     if (!job || job.cancelled) return;
     const folder = job.folder;
     this.remove(id);
-    this.client.folderFailed(folder, error);
+    if (this.onFail) this.onFail(id, error, folder);
+    else this.client.folderFailed(folder, error);
   }
 
   remove(id) {

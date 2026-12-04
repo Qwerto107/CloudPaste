@@ -624,7 +624,7 @@ func (a *App) uploadShareRecord(r *http.Request, fields map[string]string, name 
 			s.ExpiresAt = &v
 		}
 	}
-	if err := validateExpiry(s.ExpiresAt, s.MaxViews); err != nil {
+	if err := a.validateShareExpiry(r, s.ExpiresAt, s.MaxViews); err != nil {
 		return s, err
 	}
 	if fields["password"] != "" {

@@ -2,9 +2,13 @@
 import { computed, defineAsyncComponent, ref, useTemplateRef } from "vue";
 import { useRoute } from "vue-router";
 import { request, shareURL } from "./api.js";
-import { hasPermission } from "./session.js";
+import { hasPermission, session } from "./session.js";
 import { settings } from "./settings.js";
-import { shareSettingsSummary } from "./share-expiry.js";
+import {
+  clampShareDefaultHours,
+  shareMaxExpiryHours,
+  shareSettingsSummary,
+} from "./share-expiry.js";
 import ShareNameField from "./ShareNameField.vue";
 import ShareAccessFields from "./ShareAccessFields.vue";
 import ShareResult from "./ShareResult.vue";
@@ -22,7 +26,12 @@ const title = ref("");
 const slug = ref("");
 const content = ref("");
 const password = ref("");
-const hours = ref(Number(settings.share_default_expiry_hours ?? 24));
+const hours = ref(
+  clampShareDefaultHours(
+    Number(settings.share_default_expiry_hours ?? 24),
+    shareMaxExpiryHours(session.type, settings),
+  ),
+);
 const maxViews = ref(0);
 const busy = ref(false);
 const error = ref("");

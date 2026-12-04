@@ -44,6 +44,7 @@ type passwordAttemptBudget struct {
 // App 统一持有数据库和有界并发资源，不创建后台轮询池或无限缓存。
 type App struct {
 	cfg                   Config
+	startedAt             time.Time
 	limits                atomic.Pointer[runtimeLimits]
 	db                    *sql.DB
 	key                   []byte
@@ -100,7 +101,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		return nil, err
 	}
 	a := &App{
-		cfg: cfg, db: db, logger: logger,
+		cfg: cfg, startedAt: time.Now(), db: db, logger: logger,
 		requests:       make(chan struct{}, 16),
 		passwordChecks: make(chan struct{}, 2),
 		storageClients: make(map[string]cachedDriver),

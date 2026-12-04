@@ -19,14 +19,18 @@ const (
 
 // shareCleaner 后台异步回收超过保留期的过期分享记录及对应存储原件；默认关闭。
 type shareCleaner struct {
-	app           *App
-	enabled       atomic.Bool
-	retentionDays atomic.Int64
-	runMu         sync.Mutex
-	stop          chan struct{}
-	done          chan struct{}
-	trigger       chan struct{}
-	once          sync.Once
+	app               *App
+	enabled           atomic.Bool
+	retentionDays     atomic.Int64
+	runMu             sync.Mutex
+	statsMu           sync.Mutex
+	lastRunAt         time.Time
+	lastPastesDeleted int
+	lastSharesDeleted int
+	stop              chan struct{}
+	done              chan struct{}
+	trigger           chan struct{}
+	once              sync.Once
 }
 
 func (a *App) startShareCleanup() error {
@@ -110,12 +114,20 @@ func (c *shareCleaner) loop() {
 }
 
 func (c *shareCleaner) runOnce(now time.Time) (pastesDeleted int, sharesDeleted int) {
-	if c == nil || !c.enabled.Load() {
+	return c.run(now, false)
+}
+
+func (c *shareCleaner) runManual(now time.Time) (pastesDeleted int, sharesDeleted int) {
+	return c.run(now, true)
+}
+
+func (c *shareCleaner) run(now time.Time, force bool) (pastesDeleted int, sharesDeleted int) {
+	if c == nil || (!force && !c.enabled.Load()) {
 		return 0, 0
 	}
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
-	if !c.enabled.Load() {
+	if !force && !c.enabled.Load() {
 		return 0, 0
 	}
 	days := c.retentionDays.Load()
@@ -128,10 +140,31 @@ func (c *shareCleaner) runOnce(now time.Time) (pastesDeleted int, sharesDeleted 
 
 	pastesDeleted = c.cleanupPastes(ctx, cutoff)
 	sharesDeleted = c.cleanupShares(ctx, cutoff)
+	c.statsMu.Lock()
+	c.lastRunAt = now.UTC()
+	c.lastPastesDeleted = pastesDeleted
+	c.lastSharesDeleted = sharesDeleted
+	c.statsMu.Unlock()
 	if pastesDeleted > 0 || sharesDeleted > 0 {
-		c.app.logger.Info("过期分享自动清理完成", "pastes", pastesDeleted, "shares", sharesDeleted, "retention_days", days)
+		c.app.logger.Info("过期分享清理完成", "pastes", pastesDeleted, "shares", sharesDeleted, "retention_days", days, "manual", force)
 	}
 	return pastesDeleted, sharesDeleted
+}
+
+func (c *shareCleaner) status() map[string]any {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	var lastRun any
+	if !c.lastRunAt.IsZero() {
+		lastRun = c.lastRunAt.UTC().Format(time.RFC3339)
+	}
+	return map[string]any{
+		"enabled":             c.enabled.Load(),
+		"retention_days":      c.retentionDays.Load(),
+		"last_run_at":         lastRun,
+		"last_pastes_deleted": c.lastPastesDeleted,
+		"last_shares_deleted": c.lastSharesDeleted,
+	}
 }
 
 func expiredBefore(expires *string, cutoff time.Time) bool {

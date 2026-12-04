@@ -173,6 +173,9 @@ defineExpose({
               aria-describedby="transfer-stun-help"
             >
               <legend>选择 STUN 服务器</legend>
+              <p v-if="!builtinSTUN.length" class="muted small">
+                站点当前未配置 STUN 服务器（已停用）
+              </p>
               <label
                 v-for="server in builtinSTUN"
                 :key="server"

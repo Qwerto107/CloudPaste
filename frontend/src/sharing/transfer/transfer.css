@@ -2416,3 +2416,99 @@ html[data-theme="dark"] .transfer-messages {
     transform: translateY(0);
   }
 }
+
+.transfer-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+.transfer-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.transfer-queue-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.transfer-queue-header .transfer-list-heading {
+  margin: 0;
+}
+.transfer-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.transfer-chat-queue .transfer-selected {
+  margin-bottom: 0;
+  max-height: 120px;
+  overflow: auto;
+}
+.transfer-chat-queue .transfer-selected-folder {
+  margin-bottom: 0;
+}
+.transfer-group-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.transfer-group-bar .transfer-list-heading {
+  margin: 0;
+}
+.transfer-cancel-all {
+  height: 24px !important;
+  padding: 0 6px !important;
+  font-size: 11.5px !important;
+}
+.transfer-cancel-icon:hover {
+  color: var(--error) !important;
+}
+.transfer-file-actions:empty {
+  display: none;
+}
+.transfer-file-actions.single-download-row {
+  grid-template-columns: minmax(0, 1fr) 30px;
+}
+.transfer-file-actions.single-download-row .icon-button {
+  width: 30px;
+  padding: 0;
+}
+@media (min-width: 901px) {
+  .transfer-file-panel .transfer-file-list {
+    max-height: 360px;
+    overflow-y: auto;
+    padding-right: 4px;
+    scrollbar-width: thin;
+  }
+}
+.transfer-file-panel .transfer-file-title {
+  gap: 6px;
+}
+.transfer-file-panel .transfer-file-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfer-file-panel .transfer-file-meta {
+  flex-wrap: nowrap;
+  gap: 6px;
+  white-space: nowrap;
+}
+.transfer-file-panel .transfer-file-time {
+  margin-left: auto;
+}

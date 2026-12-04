@@ -122,6 +122,18 @@ export const fields = {
     label: "启用设备互传",
     help: "关闭后不能创建或加入新连接，已有连接不受影响",
   },
+  transfer_lifetime_hours: {
+    label: "连接最长持续时间",
+    help: "单次互传连接的最长存活时长，0 表示不限，仅对新连接生效",
+    unit: "小时",
+    min: 0,
+  },
+  transfer_offer_timeout_minutes: {
+    label: "文件待接收超时",
+    help: "文件或文件夹发出后等待对方接收的超时时长，0 表示不限",
+    unit: "分钟",
+    min: 0,
+  },
   transfer_reconnect_minutes: {
     label: "断线恢复保留时长",
     help: "意外断线后保留配对的时长（0–60 分钟），0 表示断线立即结束",
@@ -186,6 +198,27 @@ export const fields = {
   share_default_expiry_hours: {
     label: "新分享默认有效期",
     help: "创建时预选的期限，0 表示长期",
+    unit: "小时",
+    min: 0,
+    max: 876000,
+  },
+  share_guest_max_expiry_hours: {
+    label: "访客分享最大有效期",
+    help: "未登录访客创建文本或文件分享的最长时长，0 表示不限",
+    unit: "小时",
+    min: 0,
+    max: 876000,
+  },
+  share_apikey_max_expiry_hours: {
+    label: "API Key 分享最大有效期",
+    help: "使用 API Key 创建或修改分享的最长时长，0 表示不限",
+    unit: "小时",
+    min: 0,
+    max: 876000,
+  },
+  share_admin_max_expiry_hours: {
+    label: "管理员分享最大有效期",
+    help: "管理员创建或修改分享的最长时长，0 表示不限",
     unit: "小时",
     min: 0,
     max: 876000,
@@ -354,6 +387,8 @@ export const sections = {
       icon: "settings",
       keys: [
         "transfer_enabled",
+        "transfer_lifetime_hours",
+        "transfer_offer_timeout_minutes",
         "transfer_reconnect_minutes",
         "transfer_stun",
         "transfer_debug_logs",
@@ -378,6 +413,9 @@ export const sections = {
       icon: "link",
       keys: [
         "share_default_expiry_hours",
+        "share_guest_max_expiry_hours",
+        "share_apikey_max_expiry_hours",
+        "share_admin_max_expiry_hours",
         "share_auto_cleanup_enabled",
         "share_expired_retention_days",
         "max_upload_size",

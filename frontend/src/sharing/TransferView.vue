@@ -11,6 +11,7 @@ import {
 } from "vue";
 import { useNotification } from "naive-ui";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
+import { request } from "./api.js";
 import { session, canTransfer } from "./session.js";
 import { settings, loadSettings } from "./settings.js";
 import Icon from "./Icon.vue";
@@ -45,6 +46,7 @@ import {
 import {
   TransferClient,
   canSaveDirectly,
+  maxConcurrentFiles,
   transferID,
 } from "./transfer-client.js";
 
@@ -110,15 +112,28 @@ const stunMode = ref("site");
 // 手机上加入与创建分段显示，默认先显示加入。
 const entryTab = ref("join");
 const customSTUN = ref("");
-// 与服务端默认 STUN 列表一致，只能勾选，不再手动输入地址。
-const builtinSTUN = [
+// 默认 STUN 列表作为兜底；有创建权限时从服务端同步后台配置的列表。
+const defaultSTUN = [
   "stun:stun.miwifi.com:3478",
   "stun:stun.hitv.com:3478",
   "stun:stun.cloudflare.com:3478",
   "stun:stun.l.google.com:19302",
   "stun:stun.nextcloud.com:3478",
 ];
-const stunPicks = ref(builtinSTUN.slice(0, 2));
+const availableSTUN = ref([...defaultSTUN]);
+const stunPicks = ref(defaultSTUN.slice(0, 2));
+async function loadConfiguredSTUN() {
+  if (!canCreate.value) return;
+  try {
+    const data = await request("/transfer/stun-servers");
+    if (!Array.isArray(data?.servers)) return;
+    availableSTUN.value = data.servers;
+    const kept = stunPicks.value.filter((item) => data.servers.includes(item));
+    stunPicks.value = kept.length ? kept : [...data.servers];
+  } catch {
+    /* 保留当前列表作为兜底 */
+  }
+}
 watch(
   stunPicks,
   (servers) => {
@@ -213,8 +228,25 @@ const maxFile = ref(0);
 const busy = ref(false);
 const preferredTransport = ref("p2p");
 const receiveConcurrency = ref(16);
+const queuedFileIds = ref([]);
 const canCreate = computed(() => canTransfer("create"));
+watch(
+  [canCreate, () => session.type],
+  ([allowed]) => {
+    if (allowed) loadConfiguredSTUN();
+  },
+  { immediate: true },
+);
 const canJoin = computed(() => canTransfer("join"));
+const folderActive = computed(() =>
+  folders.value.some((folder) => folder.state === "active"),
+);
+const activeFileCount = computed(
+  () => ordinaryFiles.value.filter((file) => file.state === "active").length,
+);
+const fileSlotsFull = computed(
+  () => folderActive.value || activeFileCount.value >= maxConcurrentFiles,
+);
 const active = computed(
   () =>
     files.value.some((file) => file.state === "active") ||
@@ -595,6 +627,10 @@ function size(value) {
   return `${(value / 1024 ** index).toFixed(index ? 1 : 0)} ${["B", "KiB", "MiB", "GiB"][index]}`;
 }
 function event(message) {
+  if (message.type === "receive-queue") {
+    queuedFileIds.value = Array.isArray(message.ids) ? message.ids : [];
+    return;
+  }
   if (message.type === "folder") {
     folders.value.push({
       ...message,
@@ -643,7 +679,7 @@ function event(message) {
     joiningLocation.value = null;
     resetPeerDetails();
     pairingCode.value = message.code || "";
-    // expires_at 是房间整体有效期（约 2 小时）；配对码只在创建后 5 分钟内可用，
+    // expires_at 是房间整体有效期（可为 null 表示不限）；配对码只在创建后 5 分钟内可用，
     // 与服务端加入校验一致，取两者中较早的时间。
     const roomExpires = Date.parse(message.expires_at) || Infinity;
     const codeExpires = Date.now() + 5 * 60 * 1000;
@@ -1175,17 +1211,40 @@ function offer() {
     error.value = reason.message;
   }
 }
-async function accept(file, directly) {
+async function accept(file, directly, useDownloadTool = false) {
   if (!connected.value || file.accepting) return;
   error.value = "";
   file.accepting = true;
   try {
-    // 中继获取链接后立即开始原生下载，点对点直接选择保存位置。
-    await client.accept(file, directly, !directly);
+    // 默认中继下载完成后自动结束；仅显式选择下载器时生成可重复使用的多路链接。
+    await client.accept(file, directly, useDownloadTool);
   } catch (reason) {
     if (reason.name !== "AbortError") error.value = reason.message;
   } finally {
     file.accepting = false;
+  }
+}
+async function acceptAll(directly) {
+  if (!connected.value || folderActive.value) return;
+  error.value = "";
+  try {
+    const pending = ordinaryFiles.value.filter(
+      (file) => file.state === "offered" && file.from !== myMember.value,
+    );
+    await client.acceptAll(pending, directly, receiveConcurrency.value);
+  } catch (reason) {
+    if (reason.name !== "AbortError") error.value = reason.message;
+  }
+}
+function cancelReceiveQueue() {
+  client?.cancelReceiveQueue();
+}
+function cancelAllFiles() {
+  client?.cancelReceiveQueue();
+  for (const file of ordinaryFiles.value) {
+    if (["offered", "active"].includes(file.state)) {
+      send({ type: "cancel", id: file.id });
+    }
   }
 }
 async function copyDownloadLink(file) {
@@ -1398,7 +1457,7 @@ onBeforeUnmount(() => {
       :pasting-code="pastingCode"
       :can-create="canCreate"
       :can-join="canJoin"
-      :builtin-s-t-u-n="builtinSTUN"
+      :builtin-s-t-u-n="availableSTUN"
       @view-history="viewHistory"
       @clear-history="clearHistory"
       @open="open"
@@ -1592,21 +1651,26 @@ onBeforeUnmount(() => {
                   >
                     <template v-if="message.file.state === 'offered'">
                       <UiButton
-                        v-if="canDirect"
                         type="button"
                         size="small"
                         icon="download"
-                        :disabled="active || message.file.accepting"
-                        @click="accept(message.file, true)"
-                        >点对点下载</UiButton
-                      >
-                      <UiButton
-                        type="button"
-                        size="small"
-                        icon="download"
-                        :disabled="active || message.file.accepting"
-                        @click="accept(message.file, false)"
-                        >中继下载</UiButton
+                        :disabled="
+                          fileSlotsFull ||
+                          message.file.accepting ||
+                          queuedFileIds.includes(message.file.id)
+                        "
+                        @click="
+                          accept(
+                            message.file,
+                            preferredTransport === 'p2p' && canDirect,
+                            false,
+                          )
+                        "
+                        >{{
+                          preferredTransport === "p2p" && canDirect
+                            ? "点对点下载"
+                            : "中继下载"
+                        }}</UiButton
                       >
                     </template>
                     <UiButton
@@ -1642,7 +1706,27 @@ onBeforeUnmount(() => {
               class="transfer-queue"
               aria-label="待发送文件夹"
             >
-              <h3 class="transfer-list-heading">待发送文件夹</h3>
+              <div class="transfer-queue-header">
+                <h3 class="transfer-list-heading">待发送文件夹</h3>
+                <div class="transfer-queue-actions">
+                  <UiButton
+                    type="button"
+                    class="quiet"
+                    size="small"
+                    icon="close"
+                    @click="selectedFolder = null"
+                    >取消</UiButton
+                  >
+                  <UiButton
+                    type="button"
+                    class="primary"
+                    size="small"
+                    icon="upload"
+                    @click="offerFolder"
+                    >发送文件夹</UiButton
+                  >
+                </div>
+              </div>
               <div class="transfer-selected-folder">
                 <Icon name="folder" />
                 <div class="transfer-selected-folder-copy">
@@ -1654,31 +1738,37 @@ onBeforeUnmount(() => {
                     {{ size(selectedFolder.size) }}</span
                   >
                 </div>
-                <UiButton
-                  type="button"
-                  class="quiet"
-                  size="small"
-                  icon="close"
-                  aria-label="移除待发送文件夹"
-                  @click="selectedFolder = null"
-                />
               </div>
-              <UiButton
-                class="primary"
-                size="small"
-                icon="upload"
-                @click="offerFolder"
-                >发送文件夹</UiButton
-              >
             </section>
             <section
               v-if="selected.length"
               class="transfer-queue"
               aria-label="待发送文件"
             >
-              <h3 class="transfer-list-heading">
-                待发送 <span class="transfer-count">{{ selected.length }}</span>
-              </h3>
+              <div class="transfer-queue-header">
+                <h3 class="transfer-list-heading">
+                  待发送
+                  <span class="transfer-count">{{ selected.length }}</span>
+                </h3>
+                <div class="transfer-queue-actions">
+                  <UiButton
+                    type="button"
+                    class="quiet"
+                    size="small"
+                    icon="trash"
+                    @click="selected = []"
+                    >清空</UiButton
+                  >
+                  <UiButton
+                    type="button"
+                    class="primary"
+                    size="small"
+                    icon="upload"
+                    @click="offer"
+                    >发送所选文件（{{ selected.length }}）</UiButton
+                  >
+                </div>
+              </div>
               <ul class="transfer-selected">
                 <li v-for="(file, index) in selected" :key="index">
                   <Icon name="file" />
@@ -1697,13 +1787,6 @@ onBeforeUnmount(() => {
                   />
                 </li>
               </ul>
-              <UiButton
-                class="primary"
-                size="small"
-                icon="upload"
-                @click="offer"
-                >发送所选文件（{{ selected.length }}）</UiButton
-              >
             </section>
           </div>
           <form
@@ -1879,6 +1962,9 @@ onBeforeUnmount(() => {
             :file-groups="fileGroups"
             :my-member="myMember"
             :active="active"
+            :folder-active="folderActive"
+            :file-slots-full="fileSlotsFull"
+            :queued-ids="queuedFileIds"
             :folder-saving-supported="folderSavingSupported"
             :direct-button-theme="directButtonTheme"
             :folder-state-labels="folderStateLabels"
@@ -1895,6 +1981,9 @@ onBeforeUnmount(() => {
             @remove-task="removeTask"
             @retry="retry"
             @accept="accept"
+            @accept-all="acceptAll"
+            @cancel-queue="cancelReceiveQueue"
+            @cancel-all="cancelAllFiles"
             @copy-download-link="copyDownloadLink"
             @send="send"
           />

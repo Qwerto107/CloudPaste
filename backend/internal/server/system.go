@@ -3,6 +3,7 @@ package server
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -41,6 +42,9 @@ var defaultSettings = []setting{
 	{"max_downloads", "48", "number", 1, 0, "普通文件下载并发（1–65535）"},
 	{"max_staged_size_mb", "20480", "number", 1, 0, "上传暂存总额度（MiB，不小于单文件上限）"},
 	{"share_default_expiry_hours", "24", "number", 1, 0, "新分享默认有效期（小时，0 表示不过期）"},
+	{"share_guest_max_expiry_hours", "0", "number", 1, 0, "访客分享最大有效期（小时，0 表示不限）"},
+	{"share_apikey_max_expiry_hours", "0", "number", 1, 0, "API Key 分享最大有效期（小时，0 表示不限）"},
+	{"share_admin_max_expiry_hours", "0", "number", 1, 0, "管理员分享最大有效期（小时，0 表示不限）"},
 	{"share_auto_cleanup_enabled", "false", "bool", 1, 0, "自动清理过期分享（默认关闭，超过保留天数后清理记录与对应文件）"},
 	{"share_expired_retention_days", "180", "number", 1, 0, "过期分享保留天数（0–3650，默认 180 天）"},
 	{"preview_max_text_kb", "512", "number", 2, 0, "文本文件预览上限（KiB，16–2048）"},
@@ -50,6 +54,8 @@ var defaultSettings = []setting{
 	{"preview_audio_types", "mp3,wav,ogg,flac,m4a,aac,opus", "text", 2, 0, "音频预览扩展名（浏览器原生播放）"},
 	{"preview_allow_external_images", "false", "bool", 2, 0, "允许 Markdown 加载站外图片（默认关闭）"},
 	{"transfer_enabled", "true", "bool", 3, 0, "启用设备互传（关闭后已有连接继续传输）"},
+	{"transfer_lifetime_hours", "6", "number", 3, 0, "设备互传连接最长持续时间（小时，0 表示不限）"},
+	{"transfer_offer_timeout_minutes", "30", "number", 3, 0, "文件待接收超时时长（分钟，0 表示不限）"},
 	{"transfer_rate_mb", "64", "number", 3, 0, "全站中继速率（MiB/s，0 表示不限速）"},
 	{"transfer_max_relays", "64", "number", 3, 0, "中继总并发请求数（0 表示不限，分段下载各占一路）"},
 	{"transfer_folder_concurrency", "16", "number", 3, 0, "文件夹默认并发数"},
@@ -93,6 +99,58 @@ func privateSetting(item setting) bool {
 		item.Key == "share_auto_cleanup_enabled" || item.Key == "share_expired_retention_days"
 }
 
+func shareMaxExpirySettingKey(p *Principal) string {
+	if p == nil || p.Guest {
+		return "share_guest_max_expiry_hours"
+	}
+	if p.Admin {
+		return "share_admin_max_expiry_hours"
+	}
+	return "share_apikey_max_expiry_hours"
+}
+
+func (a *App) shareMaxExpiryHours(r *http.Request) (int64, error) {
+	key := shareMaxExpirySettingKey(principal(r))
+	var value string
+	err := a.db.QueryRowContext(r.Context(), "SELECT value FROM settings WHERE key=?", key).Scan(&value)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 || parsed > 876000 {
+		return 0, nil
+	}
+	return parsed, nil
+}
+
+func (a *App) validateShareExpiry(r *http.Request, expires *string, maxViews int) error {
+	if err := validateExpiry(expires, maxViews); err != nil {
+		return err
+	}
+	maxHours, err := a.shareMaxExpiryHours(r)
+	if err != nil {
+		return err
+	}
+	if maxHours <= 0 {
+		return nil
+	}
+	if expires == nil || *expires == "" {
+		return badRequest(fmt.Sprintf("当前身份分享最长有效期为 %d 小时，不能设为长期保留", maxHours))
+	}
+	parsed, err := time.Parse(time.RFC3339, *expires)
+	if err != nil {
+		return badRequest("expires_at 必须为 RFC3339 时间")
+	}
+	// 预留 1 分钟时钟与传输容差，避免前端恰好选择上限时因毫秒误差被拒绝。
+	if parsed.After(time.Now().Add(time.Duration(maxHours)*time.Hour + time.Minute)) {
+		return badRequest(fmt.Sprintf("分享有效期不能超过 %d 小时", maxHours))
+	}
+	return nil
+}
+
 func (a *App) defaultShareExpiry(r *http.Request) (*string, error) {
 	hours := int64(24)
 	var value string
@@ -105,6 +163,13 @@ func (a *App) defaultShareExpiry(r *http.Request) (*string, error) {
 		if e == nil && parsed >= 0 && parsed <= 876000 {
 			hours = parsed
 		}
+	}
+	maxHours, err := a.shareMaxExpiryHours(r)
+	if err != nil {
+		return nil, err
+	}
+	if maxHours > 0 && (hours == 0 || hours > maxHours) {
+		hours = maxHours
 	}
 	if hours == 0 {
 		return nil, nil
@@ -125,6 +190,7 @@ func (a *App) registerSystem(mux *apiMux) {
 	mux.ServeMux.HandleFunc("GET /api/public/settings", a.handle(a.settings))
 	mux.HandleFunc("GET /api/admin/settings", a.protected(0, true, a.settings))
 	mux.HandleFunc("PUT /api/admin/settings/group/{group}", a.protected(0, true, a.updateSettings))
+	a.registerAdminStatus(mux)
 }
 func (a *App) loadSettings(r *http.Request) ([]setting, error) {
 	items := append([]setting(nil), defaultSettings...)

@@ -177,3 +177,24 @@ func TestTransferSTUNEnvironmentRemoved(t *testing.T) {
 		}
 	}
 }
+
+func TestTransferSTUNServersEndpoint(t *testing.T) {
+	f := newFixture(t)
+	// 未开启访客创建互传时，未登录访问应返回 401
+	f.request(t, "GET", "/api/transfer/stun-servers", "", nil, nil, 401)
+	// 管理员配置自定义 STUN 后，前端拉取接口返回最新列表
+	f.request(t, "PUT", "/api/admin/settings/group/3", f.admin, map[string]any{
+		"transfer_stun": "stun:192.168.0.188:3478\nstun:stun.cloudflare.com:3478",
+	}, nil, 200)
+	res := dataMap(t, f.request(t, "GET", "/api/transfer/stun-servers", f.admin, nil, nil, 200))
+	servers := res["servers"].([]any)
+	if len(servers) != 2 || servers[0] != "stun:192.168.0.188:3478" || servers[1] != "stun:stun.cloudflare.com:3478" {
+		t.Fatalf("期望返回后台配置的 STUN 列表，实际 %+v", servers)
+	}
+	// 清空 STUN 时返回空数组
+	f.request(t, "PUT", "/api/admin/settings/group/3", f.admin, map[string]any{"transfer_stun": ""}, nil, 200)
+	empty := dataMap(t, f.request(t, "GET", "/api/transfer/stun-servers", f.admin, nil, nil, 200))
+	if len(empty["servers"].([]any)) != 0 {
+		t.Fatalf("停用 STUN 后应返回空数组，实际 %+v", empty["servers"])
+	}
+}

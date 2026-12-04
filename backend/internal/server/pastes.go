@@ -85,7 +85,7 @@ func (a *App) createPaste(w http.ResponseWriter, r *http.Request) error {
 	if !validSlug.MatchString(p.Slug) {
 		return badRequest("链接后缀格式无效")
 	}
-	if err := validateExpiry(p.ExpiresAt, p.MaxViews); err != nil {
+	if err := a.validateShareExpiry(r, p.ExpiresAt, p.MaxViews); err != nil {
 		return err
 	}
 	if p.Password != "" {
@@ -352,8 +352,10 @@ func (a *App) updatePaste(w http.ResponseWriter, r *http.Request) error {
 			if err := json.Unmarshal(body.ExpiresAt, &p.ExpiresAt); err != nil {
 				return p, badRequest("过期时间无效")
 			}
-		}
-		if err := validateExpiry(p.ExpiresAt, p.MaxViews); err != nil {
+			if err := a.validateShareExpiry(r, p.ExpiresAt, p.MaxViews); err != nil {
+				return p, err
+			}
+		} else if err := validateExpiry(p.ExpiresAt, p.MaxViews); err != nil {
 			return p, err
 		}
 		p.UpdatedAt = nowText()

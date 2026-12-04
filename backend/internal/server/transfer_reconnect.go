@@ -59,8 +59,11 @@ func (h *transferHub) peerOfflineLocked(room *transferRoom) map[string]any {
 	deadline := room.expires
 	window := h.reconnect
 	for _, member := range room.members {
-		if member != nil && !member.disconnectedAt.IsZero() && member.disconnectedAt.Add(window).Before(deadline) {
-			deadline = member.disconnectedAt.Add(window)
+		if member != nil && !member.disconnectedAt.IsZero() {
+			candidate := member.disconnectedAt.Add(window)
+			if deadline.IsZero() || candidate.Before(deadline) {
+				deadline = candidate
+			}
 		}
 	}
 	return map[string]any{"type": "peer-offline", "reconnect_until": deadline, "generation": room.generation}

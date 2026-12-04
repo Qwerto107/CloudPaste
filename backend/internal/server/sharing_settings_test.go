@@ -88,3 +88,56 @@ func TestRemovedFeaturesAndStorage(t *testing.T) {
 	f.request(t, "POST", "/api/admin/storage", f.admin, map[string]any{"name": "removed", "storage_type": "WEBDAV", "endpoint_url": "https://example.com"}, nil, 400)
 	f.request(t, "GET", "/api/storage-types", f.admin, nil, nil, 404)
 }
+
+func TestShareMaxExpiryByRole(t *testing.T) {
+	f := newFixture(t)
+	// 开启访客文本分享，并分别设置：访客最长 2 小时、API Key 最长 24 小时、管理员不限（0）。
+	f.request(t, "PUT", "/api/admin/settings/group/1", f.admin, map[string]any{
+		"guest_text_share_enabled":      true,
+		"share_default_expiry_hours":    0,
+		"share_guest_max_expiry_hours":  2,
+		"share_apikey_max_expiry_hours": 24,
+		"share_admin_max_expiry_hours":  0,
+	}, nil, 200)
+
+	// 访客：显式永久被拒；超过 2 小时被拒；2 小时内允许；省略时按上限 2 小时收敛。
+	f.request(t, "POST", "/api/paste", "", map[string]any{"content": "guest-perm", "expires_at": nil}, nil, 400)
+	f.request(t, "POST", "/api/paste", "", map[string]any{"content": "guest-long", "expires_at": time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)}, nil, 400)
+	f.request(t, "POST", "/api/paste", "", map[string]any{"content": "guest-ok", "expires_at": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)}, nil, 201)
+	guestDefault := dataMap(t, f.request(t, "POST", "/api/paste", "", map[string]any{"content": "guest-default"}, nil, 201))
+	if guestDefault["expires_at"] == nil {
+		t.Fatal("访客受限时默认有效期不应为永久")
+	}
+	if exp, err := time.Parse(time.RFC3339, guestDefault["expires_at"].(string)); err != nil || time.Until(exp) > 2*time.Hour+time.Minute {
+		t.Fatalf("访客默认有效期应收敛在 2 小时内，实际 %v", guestDefault["expires_at"])
+	}
+
+	// 创建 API Key（文本分享 + 文本管理权限）
+	createdKey := dataMap(t, f.request(t, "POST", "/api/admin/api-keys", f.admin, map[string]any{
+		"name":        "expiry-test",
+		"permissions": TextShare | TextManage,
+		"is_enable":   true,
+	}, nil, 201))
+	apiAuth := "ApiKey " + createdKey["key"].(string)
+
+	// API Key：3 小时允许，超过 24 小时被拒，永久被拒；更新有效期超过 24 小时同样被拒。
+	f.request(t, "POST", "/api/paste", apiAuth, map[string]any{"content": "key-perm", "expires_at": nil}, nil, 400)
+	f.request(t, "POST", "/api/paste", apiAuth, map[string]any{"content": "key-long", "expires_at": time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)}, nil, 400)
+	keyPaste := dataMap(t, f.request(t, "POST", "/api/paste", apiAuth, map[string]any{"content": "key-ok", "expires_at": time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)}, nil, 201))
+	slug := keyPaste["slug"].(string)
+	f.request(t, "PUT", "/api/pastes/"+slug, apiAuth, map[string]any{"expires_at": time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)}, nil, 400)
+	f.request(t, "PUT", "/api/pastes/"+slug, apiAuth, map[string]any{"expires_at": nil}, nil, 400)
+	f.request(t, "PUT", "/api/pastes/"+slug, apiAuth, map[string]any{"expires_at": time.Now().Add(12 * time.Hour).UTC().Format(time.RFC3339)}, nil, 200)
+
+	// 管理员：不限（0），仍允许长期保留或任意长有效期。
+	adminPerm := dataMap(t, f.request(t, "POST", "/api/paste", f.admin, map[string]any{"content": "admin-perm", "expires_at": nil}, nil, 201))
+	if adminPerm["expires_at"] != nil {
+		t.Fatal("管理员设为不限时应允许长期保留")
+	}
+
+	// 将管理员上限设为 12 小时后，管理员也不能设为长期或超过 12 小时。
+	f.request(t, "PUT", "/api/admin/settings/group/1", f.admin, map[string]any{"share_admin_max_expiry_hours": 12}, nil, 200)
+	f.request(t, "POST", "/api/paste", f.admin, map[string]any{"content": "admin-perm-blocked", "expires_at": nil}, nil, 400)
+	f.request(t, "POST", "/api/paste", f.admin, map[string]any{"content": "admin-long-blocked", "expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)}, nil, 400)
+	f.request(t, "POST", "/api/paste", f.admin, map[string]any{"content": "admin-ok", "expires_at": time.Now().Add(12 * time.Hour).UTC().Format(time.RFC3339)}, nil, 201)
+}

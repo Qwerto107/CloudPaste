@@ -117,6 +117,12 @@ func transferPathHash(path string) [32]byte {
 
 func (h *transferHub) expireFoldersLocked(room *transferRoom, now time.Time) {
 	for _, folder := range room.folders {
+		if folder.state == "offered" {
+			if h.offerTimeout > 0 && now.Sub(folder.created) > h.offerTimeout {
+				h.finishFolderLocked(room, folder, "cancelled")
+			}
+			continue
+		}
 		if folder.state != "active" {
 			continue
 		}

@@ -26,6 +26,12 @@ const AuditCleanupView = defineAsyncComponent(
 const IPLocationSettings = defineAsyncComponent(
   () => import("./IPLocationSettings.vue"),
 );
+const TransferStatusCard = defineAsyncComponent(
+  () => import("./admin/TransferStatusCard.vue"),
+);
+const RuntimeStatusCard = defineAsyncComponent(
+  () => import("./admin/RuntimeStatusCard.vue"),
+);
 
 const route = useRoute();
 const panel = computed(() => route.meta.panel);
@@ -199,6 +205,8 @@ const markdownKeys = ["site_announcement_content", "site_footer_markdown"];
     <h1>{{ route.meta.title || "系统设置" }}</h1>
   </header>
   <p v-if="error" class="error" role="alert">{{ error }}</p>
+  <TransferStatusCard v-if="panel === 'transfer'" />
+  <RuntimeStatusCard v-if="panel === 'global'" />
   <div v-if="loading" class="panel empty" role="status">正在加载设置…</div>
   <UiButton
     v-else-if="panel !== 'ip-location' && !definitions.length"

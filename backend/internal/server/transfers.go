@@ -23,16 +23,18 @@ import (
 )
 
 const (
-	transferRooms         = 32
-	transferRoomsPerOwner = 5
-	transferConnections   = 40
-	transferFiles         = 32
+	transferRooms              = 32
+	transferRoomsPerOwner      = 5
+	transferConnections        = 40
+	transferFiles              = 32
+	transferMaxConcurrentFiles = 8
 	// 覆盖一批文件夹任务的通知与状态消息，并保留控制消息空间。
 	transferQueue     = 3*transferFolderMaxConcurrency + transferFiles
-	transferFrame     = 16 << 10
-	transferLifetime  = 2 * time.Hour
-	transferIdle      = time.Minute
-	transferReconnect = 5 * time.Minute
+	transferFrame        = 16 << 10
+	transferLifetime     = 6 * time.Hour
+	transferOfferTimeout = 30 * time.Minute
+	transferIdle         = time.Minute
+	transferReconnect    = 5 * time.Minute
 )
 
 // 房间、成员和文件状态只在 mu 下修改；网络读写从不持有这把锁。
@@ -53,7 +55,7 @@ type transferHub struct {
 	folderConcurrency, folderReservations int
 	nextByte                              time.Time
 	maxFile, bytesPerSecond               int64
-	reconnect                             time.Duration
+	lifetime, offerTimeout, reconnect     time.Duration
 	stun                                  string
 	enabled                               atomic.Bool
 }
@@ -72,6 +74,17 @@ type transferRoom struct {
 	maxFile           int64
 	ctx               context.Context
 	cancel            context.CancelFunc
+}
+
+func (r *transferRoom) expired(now time.Time) bool {
+	return !r.expires.IsZero() && !now.Before(r.expires)
+}
+
+func (r *transferRoom) expiresAtJSON() any {
+	if r.expires.IsZero() {
+		return nil
+	}
+	return r.expires
 }
 
 type transferMember struct {
@@ -125,7 +138,7 @@ func transferSecret() string {
 
 func newTransferHub(a *App) *transferHub {
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &transferHub{app: a, ctx: ctx, cancel: cancel, rooms: map[string]*transferRoom{}, limits: newRateLimitTable(1024), probes: newRateLimitTable(256), connections: map[string]int{}, maxFile: a.cfg.TransferMaxFileBytes, bytesPerSecond: a.cfg.TransferBytesPerSecond, reconnect: transferReconnect, stun: defaultTransferSTUN}
+	h := &transferHub{app: a, ctx: ctx, cancel: cancel, rooms: map[string]*transferRoom{}, limits: newRateLimitTable(1024), probes: newRateLimitTable(256), connections: map[string]int{}, maxFile: a.cfg.TransferMaxFileBytes, bytesPerSecond: a.cfg.TransferBytesPerSecond, lifetime: transferLifetime, offerTimeout: transferOfferTimeout, reconnect: transferReconnect, stun: defaultTransferSTUN}
 	if h.maxFile <= 0 {
 		h.maxFile = 10 << 30
 	}
@@ -179,7 +192,7 @@ func (h *transferHub) sweep() {
 			h.mu.Lock()
 			var owners []*transferRoom
 			for _, room := range h.rooms {
-				if room.ctx.Err() != nil || now.After(room.expires) || h.reconnectExpiredLocked(room, now) || (!room.paired && (now.Sub(room.created) > 5*time.Minute || (!room.members[0].connected && now.Sub(room.created) > 15*time.Second))) {
+				if room.ctx.Err() != nil || room.expired(now) || h.reconnectExpiredLocked(room, now) || (!room.paired && (now.Sub(room.created) > 5*time.Minute || (!room.members[0].connected && now.Sub(room.created) > 15*time.Second))) {
 					h.removeLocked(room)
 					continue
 				}
@@ -189,7 +202,7 @@ func (h *transferHub) sweep() {
 				}
 				h.expireFoldersLocked(room, now)
 				for _, file := range room.files {
-					if file.state == "offered" && now.Sub(file.lastActivity()) > 5*time.Minute {
+					if file.state == "offered" && h.offerTimeout > 0 && now.Sub(file.lastActivity()) > h.offerTimeout {
 						h.finishLocked(file, "cancelled")
 					}
 					idle := transferIdle
@@ -274,6 +287,7 @@ func transferName(s string) string {
 }
 
 func (a *App) registerTransfers(mux *apiMux) {
+	mux.HandleFunc("GET /api/transfer/stun-servers", a.guestOrProtected(guestCreateTransfer, TextShare|FileShare, a.transferSTUNServers))
 	mux.HandleFunc("POST /api/transfer/create", a.guestOrProtected(guestCreateTransfer, TextShare|FileShare, a.createTransfer))
 	// 加入入口可认证登录身份；后续互传仍只使用短期成员凭证。
 	mux.HandleFunc("POST /api/transfer/join", a.handle(a.joinTransfer))
@@ -307,6 +321,22 @@ func (a *App) transferOrigin(r *http.Request, required bool) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) transferSTUNServers(w http.ResponseWriter, r *http.Request) error {
+	if !a.transfers.enabled.Load() {
+		return transferUnavailable()
+	}
+	h := a.transfers
+	h.mu.Lock()
+	raw := h.stun
+	h.mu.Unlock()
+	servers := []string{}
+	if raw != "" {
+		servers = strings.Split(raw, "\n")
+	}
+	a.write(w, 200, map[string]any{"servers": servers}, "获取 STUN 列表成功")
+	return nil
 }
 
 func (a *App) createTransfer(w http.ResponseWriter, r *http.Request) error {
@@ -372,9 +402,18 @@ func (a *App) createTransfer(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 	}
-	ctx, cancel := context.WithDeadline(h.ctx, time.Now().Add(transferLifetime))
-	room := &transferRoom{id: randomID(), code: code, owner: *p, ip: ip, created: time.Now(), expires: time.Now().Add(transferLifetime), files: map[string]*transferFile{}, ctx: ctx, cancel: cancel, relayOnly: body.RelayOnly, maxFile: h.maxFile}
-	member := &transferMember{room: room, index: 0, name: name, device: device, created: time.Now(), out: make(chan any, transferQueue)}
+	now := time.Now()
+	var ctx context.Context
+	var cancel context.CancelFunc
+	var expires time.Time
+	if h.lifetime > 0 {
+		expires = now.Add(h.lifetime)
+		ctx, cancel = context.WithDeadline(h.ctx, expires)
+	} else {
+		ctx, cancel = context.WithCancel(h.ctx)
+	}
+	room := &transferRoom{id: randomID(), code: code, owner: *p, ip: ip, created: now, expires: expires, files: map[string]*transferFile{}, ctx: ctx, cancel: cancel, relayOnly: body.RelayOnly, maxFile: h.maxFile}
+	member := &transferMember{room: room, index: 0, name: name, device: device, created: now, out: make(chan any, transferQueue)}
 	member.audit = a.transferAuditIdentity(r)
 	// 返回给浏览器的凭证只保留在页面内存，服务端只保存其摘要。
 	secret := transferSecret()
@@ -385,7 +424,7 @@ func (a *App) createTransfer(w http.ResponseWriter, r *http.Request) error {
 	h.mu.Unlock()
 	setAuditTarget(r, room.id)
 	a.setTransferAuditDetails(r, device, ip, nil)
-	a.write(w, 201, map[string]any{"token": secret, "code": code, "member": 0, "expires_at": room.expires, "max_file_size": room.maxFile, "reconnect_window_seconds": reconnectSeconds}, "连接已创建")
+	a.write(w, 201, map[string]any{"token": secret, "code": code, "member": 0, "expires_at": room.expiresAtJSON(), "max_file_size": room.maxFile, "reconnect_window_seconds": reconnectSeconds}, "连接已创建")
 	return nil
 }
 
@@ -450,7 +489,7 @@ func (a *App) joinTransfer(w http.ResponseWriter, r *http.Request) error {
 		h.mu.Unlock()
 		setAuditTarget(r, room.id)
 		a.setTransferAuditDetails(r, device, ip, details)
-		a.write(w, 200, map[string]any{"token": secret, "member": 1, "expires_at": room.expires, "max_file_size": room.maxFile, "reconnect_window_seconds": reconnectSeconds}, "等待对方确认")
+		a.write(w, 200, map[string]any{"token": secret, "member": 1, "expires_at": room.expiresAtJSON(), "max_file_size": room.maxFile, "reconnect_window_seconds": reconnectSeconds}, "等待对方确认")
 		return nil
 	}
 	h.mu.Unlock()
@@ -535,7 +574,7 @@ func (a *App) transferSocket(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if member == nil || h.reconnectExpiredLocked(member.room, time.Now()) || !time.Now().Before(member.room.expires) {
+	if member == nil || h.reconnectExpiredLocked(member.room, time.Now()) || member.room.expired(time.Now()) {
 		h.mu.Unlock()
 		_ = c.Close(websocket.StatusPolicyViolation, "连接已失效")
 		return
@@ -548,7 +587,7 @@ func (a *App) transferSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	location := a.locateIP(ip)
 	h.mu.Lock()
-	if (member.connected && !auth.Resume) || member.room.ctx.Err() != nil || h.rooms[member.room.id] != member.room || h.reconnectExpiredLocked(member.room, time.Now()) || !time.Now().Before(member.room.expires) {
+	if (member.connected && !auth.Resume) || member.room.ctx.Err() != nil || h.rooms[member.room.id] != member.room || h.reconnectExpiredLocked(member.room, time.Now()) || member.room.expired(time.Now()) {
 		h.mu.Unlock()
 		_ = c.Close(websocket.StatusPolicyViolation, "连接已失效")
 		return
@@ -770,9 +809,27 @@ func (h *transferHub) messageLocked(m *transferMember, msg transferMessage) erro
 		if f.folder != nil && msg.Mode != f.folder.mode {
 			return badRequest("文件夹传输方式不一致")
 		}
-		for _, other := range r.files {
-			if other.state == "active" && (f.folder == nil || other.folder != f.folder) {
-				return badRequest("请先完成当前文件传输")
+		if f.folder == nil {
+			activeOrdinary := 0
+			for _, other := range r.files {
+				if other.state != "active" {
+					continue
+				}
+				if other.folder != nil {
+					return badRequest("请先完成当前文件夹传输")
+				}
+				if other.imageType == "" {
+					activeOrdinary++
+				}
+			}
+			if f.imageType == "" && activeOrdinary >= transferMaxConcurrentFiles {
+				return badRequest("同时传输的文件数量已达上限")
+			}
+		} else {
+			for _, other := range r.files {
+				if other.state == "active" && other.folder != f.folder {
+					return badRequest("请先完成当前文件传输")
+				}
 			}
 		}
 		if msg.Mode != "relay" && msg.Mode != "tool" && (msg.Mode != "p2p" || r.relayOnly) {
@@ -800,7 +857,7 @@ func (h *transferHub) messageLocked(m *transferMember, msg transferMessage) erro
 		} else if f.mode == "tool" {
 			// 只在接收方明确选择下载工具后开放可重试票据，不触发浏览器自动下载。
 			expires := time.Now().Add(30 * time.Minute)
-			if r.expires.Before(expires) {
+			if !r.expires.IsZero() && r.expires.Before(expires) {
 				expires = r.expires
 			}
 			f.cancel()
