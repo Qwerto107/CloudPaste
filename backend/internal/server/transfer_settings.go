@@ -116,12 +116,12 @@ func (a *App) transferSettingValues() map[string]string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return map[string]string{
-		"transfer_enabled":             strconv.FormatBool(h.enabled.Load()),
-		"transfer_stun":                h.stun,
-		"transfer_rate_mb":             strconv.FormatInt(h.bytesPerSecond>>20, 10),
-		"transfer_max_relays":          strconv.Itoa(h.maxRelays),
-		"transfer_folder_concurrency":  strconv.Itoa(h.folderConcurrency),
-		"transfer_max_file_mb":         strconv.FormatInt(h.maxFile>>20, 10),
+		"transfer_enabled":               strconv.FormatBool(h.enabled.Load()),
+		"transfer_stun":                  h.stun,
+		"transfer_rate_mb":               strconv.FormatInt(h.bytesPerSecond>>20, 10),
+		"transfer_max_relays":            strconv.Itoa(h.maxRelays),
+		"transfer_folder_concurrency":    strconv.Itoa(h.folderConcurrency),
+		"transfer_max_file_mb":           strconv.FormatInt(h.maxFile>>20, 10),
 		"transfer_reconnect_minutes":     strconv.FormatInt(int64(h.reconnect/time.Minute), 10),
 		"transfer_lifetime_hours":        strconv.FormatInt(int64(h.lifetime/time.Hour), 10),
 		"transfer_offer_timeout_minutes": strconv.FormatInt(int64(h.offerTimeout/time.Minute), 10),

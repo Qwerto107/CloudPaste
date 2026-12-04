@@ -29,7 +29,7 @@ const (
 	transferFiles              = 32
 	transferMaxConcurrentFiles = 8
 	// 覆盖一批文件夹任务的通知与状态消息，并保留控制消息空间。
-	transferQueue     = 3*transferFolderMaxConcurrency + transferFiles
+	transferQueue        = 3*transferFolderMaxConcurrency + transferFiles
 	transferFrame        = 16 << 10
 	transferLifetime     = 6 * time.Hour
 	transferOfferTimeout = 30 * time.Minute

@@ -9,5 +9,5 @@ func diskSpace(path string) (freeBytes, totalBytes uint64, ok bool) {
 	if err := syscall.Statfs(path, &stat); err != nil {
 		return 0, 0, false
 	}
-	return stat.Bavail * uint64(stat.Bsize), stat.Blocks * uint64(stat.Bsize), true
+	return uint64(stat.Bavail) * uint64(stat.Bsize), uint64(stat.Blocks) * uint64(stat.Bsize), true
 }
