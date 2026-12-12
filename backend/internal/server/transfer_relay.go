@@ -83,6 +83,7 @@ func (h *transferHub) finishLocked(f *transferFile, state string) {
 	}
 	f.state = state
 	if f.folder == nil {
+		f.room.offeredBytes = max(0, f.room.offeredBytes-f.size)
 		result := "failure"
 		if state == "complete" {
 			result = "success"
@@ -112,6 +113,9 @@ func (h *transferHub) finishLocked(f *transferFile, state string) {
 	}
 	h.broadcastLocked(f.room, map[string]any{"type": "state", "id": f.id, "state": state, "mode": f.mode, "bytes": f.bytes})
 	h.finishFolderEntryLocked(f, state)
+	if f.folder == nil {
+		pruneTransferHistoryLocked(f.room)
+	}
 	h.dispatchFolderQueuesLocked()
 }
 

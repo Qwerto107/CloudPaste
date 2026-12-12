@@ -47,6 +47,7 @@ import {
   TransferClient,
   canSaveDirectly,
   maxConcurrentFiles,
+  maxPendingFiles,
   transferID,
 } from "./transfer-client.js";
 
@@ -218,7 +219,6 @@ const messageClock = new Intl.DateTimeFormat("zh-CN", {
   hour12: false,
 });
 const pasting = ref(false);
-const offeredCount = ref(0);
 const fileInput = ref(null);
 const imageInput = ref(null);
 const dragDepth = ref(0);
@@ -754,7 +754,6 @@ function event(message) {
   } else if (message.type === "text") {
     appendMessage({ ...message, id: transferID() });
   } else if (message.type === "file") {
-    if (!message.folder) offeredCount.value++;
     // 双方使用服务端的发送时间；只在收到任务时格式化，进度更新不重复计算。
     const sent = new Date(message.sent_at);
     files.value.push({
@@ -923,7 +922,6 @@ async function open(kind) {
   files.value = [];
   folders.value = [];
   selectedFolder.value = null;
-  offeredCount.value = 0;
   selected.value = [];
   messages.value = [];
   names.value = [];
@@ -1033,14 +1031,24 @@ function handleMessageKeydown(event) {
     sendText();
   }
 }
+const pendingTaskCount = computed(
+  () =>
+    files.value.filter(
+      (file) => !file.folder && ["offered", "active"].includes(file.state),
+    ).length +
+    folders.value.filter((folder) =>
+      ["offered", "active"].includes(folder.state),
+    ).length,
+);
 function addFiles(items) {
   const remaining = Math.max(
     0,
-    32 - offeredCount.value - selected.value.length,
+    maxPendingFiles - pendingTaskCount.value - selected.value.length,
   );
   const incoming = Array.from(items || []);
   selected.value.push(...incoming.slice(0, remaining));
-  if (incoming.length > remaining) error.value = "每次连接最多发送 32 个文件";
+  if (incoming.length > remaining)
+    error.value = `同时待接收或传输中的文件最多 ${maxPendingFiles} 个`;
 }
 function choose(event) {
   addFiles(event.target.files);

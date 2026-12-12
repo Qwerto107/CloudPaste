@@ -23,6 +23,7 @@ const sendBufferLimit = 4 * 1024 * 1024;
 const defaultReconnectWindow = 5 * 60 * 1000;
 const latencyPollInterval = 5000;
 export const maxConcurrentFiles = 8;
+export const maxPendingFiles = 128;
 
 async function createUniqueWritable(dirHandle, name) {
   const safeName = String(name || "file").replace(/[/\\]/g, "_") || "file";
@@ -784,6 +785,20 @@ export class TransferClient {
     void this.dispatchReceiveQueue();
   }
 
+  activeTaskCount() {
+    let count = 0;
+    for (const id of this.pendingOffers) {
+      if (!this.folderOfferOwners.has(id)) count++;
+    }
+    for (const file of this.files.values()) {
+      if (!file.folder && ["offered", "active"].includes(file.state)) count++;
+    }
+    for (const folder of this.folders.values()) {
+      if (["offered", "active"].includes(folder.state)) count++;
+    }
+    return count;
+  }
+
   offerFolder(folder) {
     if (
       !Number.isInteger(folder.count) ||
@@ -791,8 +806,8 @@ export class TransferClient {
       folder.count > folderMaxEntries
     )
       throw new Error(`文件夹最多包含 ${folderMaxEntries} 个文件和空目录`);
-    if (this.folders.size + this.files.size + this.pendingOffers.size >= 32)
-      throw new Error("本次连接的任务额度已用完");
+    if (this.activeTaskCount() >= maxPendingFiles)
+      throw new Error(`同时待接收或传输中的任务最多 ${maxPendingFiles} 个`);
     const id = transferID();
     this.folderSources.set(id, {
       folder,
@@ -1087,15 +1102,8 @@ export class TransferClient {
   }
 
   offer(files, images = false, folder = null) {
-    if (
-      !folder &&
-      this.files.size +
-        this.pendingOffers.size +
-        this.folders.size +
-        files.length >
-        32
-    )
-      throw new Error("每次连接最多发送 32 个文件");
+    if (!folder && this.activeTaskCount() + files.length > maxPendingFiles)
+      throw new Error(`同时待接收或传输中的文件最多 ${maxPendingFiles} 个`);
     for (const file of files) {
       if (/[\p{Cc}\p{Cf}]/u.test(file.name))
         throw new Error("文件名包含不支持的控制或格式字符");

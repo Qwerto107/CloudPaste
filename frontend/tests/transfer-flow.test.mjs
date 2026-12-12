@@ -587,9 +587,20 @@ test("重发不绕过发送者身份、会话额度或主动移除，晚到异�
   client.sources.set(file.client_id, { name: "retry.txt", size: 10 });
   assert.throws(() => client.retry(file.id), /无法重新发送/);
   file.from = 0;
-  for (let i = 0; i < 31; i++) client.files.set(String(i), {});
-  assert.throws(() => client.retry(file.id), /最多发送 32/);
+  for (let i = 0; i < 128; i++)
+    client.files.set(String(i), { state: "offered" });
+  assert.throws(() => client.retry(file.id), /最多 128/);
   assert.equal(sent.length, 0);
+  // 已有任务进入终态后应释放名额，允许继续重发或发送新文件。
+  client.files.get("0").state = "complete";
+  client.retry(file.id);
+  assert.equal(sent.length, 1);
+  client.handle({
+    type: "error",
+    client_id: file.retryClientID,
+    message: "模拟撤销以便继续测试",
+  });
+  sent.length = 0;
   client.forgetSource(file.id);
   assert.equal(client.sources.size, 0);
   client.fileFailed(file.id, new Error("迟到的错误"));

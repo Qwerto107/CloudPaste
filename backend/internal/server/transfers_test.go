@@ -660,3 +660,62 @@ func TestTransferSettingsValidatePersistAndSnapshot(t *testing.T) {
 		t.Fatal("debug setting not restored")
 	}
 }
+
+func TestTransferActiveQuotaAndHistoryPruning(t *testing.T) {
+	f, _, a, b := transferPair(t)
+	h := f.app.transfers
+	h.mu.Lock()
+	var room *transferRoom
+	for _, r := range h.rooms {
+		room = r
+	}
+	room.maxFile = 100
+	h.mu.Unlock()
+	setRuntimeLimitsForTest(f.app, func(limits *runtimeLimits) {
+		limits.RateLimits.TransferMessagesPerMember = 1000
+	})
+
+	// 同时挂起 128 个未结束任务应全部成功，第 129 个被拒。
+	ids := make([]string, 0, transferFiles)
+	for i := 0; i < transferFiles; i++ {
+		a.send(map[string]any{"type": "offer", "client_id": fmt.Sprintf("c-%d", i), "name": fmt.Sprintf("f-%d.txt", i), "size": 1})
+		msg := a.next("file")
+		b.next("file")
+		ids = append(ids, msg["id"].(string))
+	}
+	a.send(map[string]any{"type": "offer", "client_id": "overflow", "name": "over.txt", "size": 1})
+	a.next("error")
+
+	// 取消全部 128 个任务后应释放任务数与字节额度，并允许继续发送超过 128 个文件和超过 maxFile*4 的累计字节。
+	for _, id := range ids {
+		a.send(map[string]any{"type": "cancel", "id": id})
+		a.next("state")
+		b.next("state")
+	}
+	h.mu.Lock()
+	if room.offeredBytes != 0 {
+		h.mu.Unlock()
+		t.Fatalf("expected offeredBytes to reset to 0 after cancel, got %d", room.offeredBytes)
+	}
+	h.mu.Unlock()
+
+	for i := 0; i < 6; i++ {
+		a.send(map[string]any{"type": "offer", "client_id": fmt.Sprintf("big-%d", i), "name": fmt.Sprintf("big-%d.bin", i), "size": 100})
+		msg := a.next("file")
+		b.next("file")
+		a.send(map[string]any{"type": "cancel", "id": msg["id"]})
+		a.next("state")
+		b.next("state")
+	}
+
+	h.mu.Lock()
+	finishedCount := len(room.files)
+	offeredBytes := room.offeredBytes
+	h.mu.Unlock()
+	if finishedCount > transferHistoryLimit {
+		t.Fatalf("finished history should be pruned to %d, got %d", transferHistoryLimit, finishedCount)
+	}
+	if offeredBytes != 0 {
+		t.Fatalf("expected offeredBytes 0 after big cancels, got %d", offeredBytes)
+	}
+}

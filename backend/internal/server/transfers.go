@@ -26,7 +26,8 @@ const (
 	transferRooms              = 32
 	transferRoomsPerOwner      = 5
 	transferConnections        = 40
-	transferFiles              = 32
+	transferFiles              = 128
+	transferHistoryLimit       = 128
 	transferMaxConcurrentFiles = 8
 	// 覆盖一批文件夹任务的通知与状态消息，并保留控制消息空间。
 	transferQueue        = 3*transferFolderMaxConcurrency + transferFiles
@@ -769,8 +770,8 @@ func (h *transferHub) messageLocked(m *transferMember, msg transferMessage) erro
 				return badRequest("文件夹包含重复路径或同名文件与目录")
 			}
 		}
-		if transferName(msg.Name) == "" || len(msg.ClientID) > 64 || msg.ClientID == "" || msg.Size < 0 || msg.Size > r.maxFile || len(r.files) >= transferFiles+transferFolderMaxConcurrency || (folder == nil && (ordinaryTransferTasks(r)+len(r.folders) >= transferFiles || r.offeredBytes+msg.Size > r.maxFile*4)) {
-			return badRequest("文件名称、大小或本次连接的文件额度不符合限制")
+		if transferName(msg.Name) == "" || len(msg.ClientID) > 64 || msg.ClientID == "" || msg.Size < 0 || msg.Size > r.maxFile || len(r.files) >= transferFiles+transferHistoryLimit+transferFolderMaxConcurrency || (folder == nil && (ordinaryTransferTasks(r)+activeTransferFolders(r) >= transferFiles || r.offeredBytes+msg.Size > r.maxFile*4)) {
+			return badRequest("文件名称、大小或当前待传输的文件额度不符合限制")
 		}
 		f := &transferFile{id: randomID(), clientID: msg.ClientID, name: transferName(msg.Name), imageType: msg.ImageType, size: msg.Size, sender: m.index, room: r, state: "offered", created: time.Now()}
 		f.folder, f.folderEntry = folder, msg.Folder

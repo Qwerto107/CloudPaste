@@ -199,6 +199,7 @@ func (h *transferHub) finishFolderLocked(room *transferRoom, folder *transferFol
 		return
 	}
 	folder.state = state
+	room.offeredBytes = max(0, room.offeredBytes-folder.size)
 	if folder.mode == "relay" {
 		h.folderReservations -= folder.pending
 	}
@@ -220,6 +221,7 @@ func (h *transferHub) finishFolderLocked(room *transferRoom, folder *transferFol
 	}
 	h.auditFolderLocked(room, folder, "文件夹传输结束", result)
 	h.folderStateLocked(room, folder)
+	pruneTransferHistoryLocked(room)
 }
 
 // 全站额度先为待发条目预留；活跃文件夹共享可用份额，防止一个长队列饿死其他连接。
@@ -296,7 +298,7 @@ func (h *transferHub) folderMessageLocked(member *transferMember, msg transferMe
 		return nil
 	}
 	if msg.Type == "folder-offer" {
-		if !validTransferPath(msg.Name, false) || strings.Contains(msg.Name, "/") || msg.ClientID == "" || len(msg.ClientID) > 64 || msg.Count < 1 || msg.Count > transferFolderMaxEntries || msg.Size < 0 || msg.Size > room.maxFile*4-room.offeredBytes || ordinaryTransferTasks(room)+len(room.folders) >= transferFiles {
+		if !validTransferPath(msg.Name, false) || strings.Contains(msg.Name, "/") || msg.ClientID == "" || len(msg.ClientID) > 64 || msg.Count < 1 || msg.Count > transferFolderMaxEntries || msg.Size < 0 || msg.Size > room.maxFile*4-room.offeredBytes || ordinaryTransferTasks(room)+activeTransferFolders(room) >= transferFiles {
 			return badRequest("文件夹名称、大小或任务额度无效")
 		}
 		if room.folders == nil {
@@ -386,11 +388,61 @@ func (h *transferHub) folderMessageLocked(member *transferMember, msg transferMe
 func ordinaryTransferTasks(room *transferRoom) int {
 	count := 0
 	for _, file := range room.files {
-		if file.folder == nil {
+		if file.folder == nil && (file.state == "offered" || file.state == "active") {
 			count++
 		}
 	}
 	return count
+}
+
+func activeTransferFolders(room *transferRoom) int {
+	count := 0
+	for _, folder := range room.folders {
+		if folder.state == "offered" || folder.state == "active" {
+			count++
+		}
+	}
+	return count
+}
+
+// 仅保留最近一批已结束的任务状态用于断线重连同步，防止长连接房间内存无限增长。
+func pruneTransferHistoryLocked(room *transferRoom) {
+	for {
+		finished := 0
+		var oldestID string
+		var oldestAt time.Time
+		for id, file := range room.files {
+			if file.folder != nil || file.state == "offered" || file.state == "active" {
+				continue
+			}
+			finished++
+			if oldestID == "" || file.created.Before(oldestAt) {
+				oldestID, oldestAt = id, file.created
+			}
+		}
+		if finished <= transferHistoryLimit || oldestID == "" {
+			break
+		}
+		delete(room.files, oldestID)
+	}
+	for {
+		finished := 0
+		var oldestID string
+		var oldestAt time.Time
+		for id, folder := range room.folders {
+			if folder.state == "offered" || folder.state == "active" {
+				continue
+			}
+			finished++
+			if oldestID == "" || folder.created.Before(oldestAt) {
+				oldestID, oldestAt = id, folder.created
+			}
+		}
+		if finished <= transferHistoryLimit || oldestID == "" {
+			break
+		}
+		delete(room.folders, oldestID)
+	}
 }
 
 func (h *transferHub) finishFolderEntryLocked(file *transferFile, state string) {
